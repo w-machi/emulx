@@ -93,10 +93,21 @@ typedef struct {
     uint8_t ram[1 << 20];
 } cpu_t;
 
-static inline size_t rd(uint16_t insn) { return bits(insn, 6, 4); }
-static inline size_t fn3(uint16_t insn) { return bits(insn, 9, 7); }
-static inline size_t rs1(uint16_t insn) { return bits(insn, 12, 10); }
-static inline size_t rs2(uint16_t insn) { return bits(insn, 15, 13); }
+static inline size_t rd(uint16_t insn) {
+    return bits(insn, 6, 4);
+}
+
+static inline size_t fn3(uint16_t insn) {
+    return bits(insn, 9, 7);
+}
+
+static inline size_t rs1(uint16_t insn) {
+    return bits(insn, 12, 10);
+}
+
+static inline size_t rs2(uint16_t insn) {
+    return bits(insn, 15, 13);
+}
 
 uint16_t ram_read(const uint8_t *ram, uint32_t address) {
     return ram[address] | ram[address + 1] << 8;
@@ -149,8 +160,52 @@ bool compare(uint16_t funct3, uint16_t s1, uint16_t s2) {
     }
 }
 
+uint16_t sret(cpu_t *cpu) {
+    const uint16_t mstatus = cpu->mstatus;
+
+    if (cpu->prv == PRV_U) return ILLEGAL_INSTRUCTION;
+    if (cpu->prv == PRV_S && bit(mstatus, 13)) return ILLEGAL_INSTRUCTION;
+
+    cpu->pc = cpu->trap[0].epc & 0xfffe;
+    cpu->prv = bit(mstatus, 4);
+    cpu->mstatus = (mstatus & 0xfeea) | bit(mstatus, 2) | 4;
+
+    return 0;
+}
+
+uint16_t mret(cpu_t *cpu) {
+    const uint16_t mstatus = cpu->mstatus;
+
+    if (cpu->prv != PRV_M) return ILLEGAL_INSTRUCTION;
+
+    cpu->pc = cpu->trap[1].epc & 0xfffe;
+    cpu->prv = bits(mstatus, 7, 6);
+    cpu->mstatus = (mstatus & 0xff35) | bit(mstatus, 3) << 1 | 8;
+
+    if (cpu->prv != PRV_M) cpu->mstatus &= 0xfeff;
+
+    return 0;
+}
+
 uint16_t SYSTEM(cpu_t *cpu, uint16_t insn) {
+    switch (insn) {
+        case 0x0080: return ECALL_FROM_USER + cpu->prv;
+        case 0x0180: return sret(cpu);
+        case 0x0280: return BREAKPOINT;
+        case 0x0380: return mret(cpu);
+
+        case 0x0100: // NOP
+        case 0x0200: // FENCE.I
+        case 0x0300: // WFI
+            break;
+
+        default: // FENCE
+            if (insn == 0 || bits(insn, 9, 4)) return ILLEGAL_INSTRUCTION;
+    }
+
+    cpu->pc += 2; // FENCE, NOP, FENCE.I, WFI
     
+    return 0;
 }
 
 uint16_t BRANCH(cpu_t *cpu, uint16_t insn) {
@@ -192,7 +247,9 @@ uint16_t OP(cpu_t *cpu, uint16_t insn) {
     return 0;
 }
 
-uint16_t CSR(cpu_t *cpu, uint16_t insn) {}
+uint16_t CSR(cpu_t *cpu, uint16_t insn) {
+    
+}
 
 uint16_t MD(cpu_t *cpu, uint16_t insn) {
     cpu->gpr[rd(insn)] =
@@ -515,7 +572,7 @@ void tty_refresh(cpu_t *cpu) {
 
     if (redraw) fputs("\x1b[0m\x1b[2J", stdout);
 
-     for (unsigned row = 0; row < 25 && row < size.ws_row; ++row) {
+    for (unsigned row = 0; row < 25 && row < size.ws_row; ++row) {
         for (unsigned col = 0; col < 80 && col < size.ws_col; ++col) {
             const size_t i = 2 * (80 * row + col);
 
