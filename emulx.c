@@ -109,6 +109,14 @@ static inline size_t rs2(uint16_t insn) {
     return bits(insn, 15, 13);
 }
 
+uint16_t mip(const cpu_t *cpu) {
+    const bool mtip = cpu->mtime >= cpu->mtimecmp;
+    const bool seip = cpu->key != 0;
+    const bool stip = cpu->mtime >= cpu->stimecmp;
+    
+    return mtip << 2 | seip << 1 | stip;
+}
+
 uint16_t ram_read(const uint8_t *ram, uint32_t address) {
     return ram[address] | ram[address + 1] << 8;
 }
@@ -187,6 +195,15 @@ uint16_t mret(cpu_t *cpu) {
     return 0;
 }
 
+uint16_t csr_modify(uint16_t funct3, uint16_t old, uint16_t s1) {
+    switch (funct3 >> 1) {
+        case 0:  return old;
+        case 1:  return s1;
+        case 2:  return old | s1;
+        default: return old & ~s1;
+    }
+}
+
 uint16_t SYSTEM(cpu_t *cpu, uint16_t insn) {
     switch (insn) {
         case 0x0080: return ECALL_FROM_USER + cpu->prv;
@@ -248,7 +265,46 @@ uint16_t OP(cpu_t *cpu, uint16_t insn) {
 }
 
 uint16_t CSR(cpu_t *cpu, uint16_t insn) {
+    const size_t bank = bit(insn, 7);
+    const size_t csr = bits(insn, 15, 13);
+
+    if (cpu->prv < (bank ? PRV_M : PRV_S)) return ILLEGAL_INSTRUCTION;
+
+    if (cpu->prv == PRV_S && csr == 0 && bit(cpu->mstatus, 11))
+        return ILLEGAL_INSTRUCTION;
+
+    struct trap *trap = &cpu->trap[bank];
+
+    const uint16_t delegated = bits(cpu->mstatus, 15, 14);
+    uint16_t pending = mip(cpu);
+
+    const struct { uint16_t *reg, mask[2]; } csrs[] = {
+        { bank ? &cpu->medeleg : &cpu->asr, { 0xff7f, 0xb3fe } },
+        { &trap->scratch, { 0xffff,    0xffff } },
+        { &cpu->mie,      { delegated, 0x000f } },
+        { &trap->tvec,    { 0xffff,    0xffff } },
+        { &cpu->mstatus,  { 0x0615,    0xffdf } },
+        { &trap->epc,     { 0xffff,    0xffff } },
+        { &pending,       { delegated, 0x000f } },
+        { &trap->cause,   { 0xffff,    0xffff } },
+    };
+
+    uint16_t *reg = csrs[csr].reg;
+    uint16_t mask = csrs[csr].mask[bank];
+
+    const uint16_t old = *reg & mask;
+    const uint16_t value = csr_modify(fn3(insn), old, cpu->gpr[rs1(insn)]);
+
+    if (reg == &cpu->asr && (cpu->prv != PRV_M || !bit(value, 7)))
+        mask = 0x007f;
     
+    *reg = (*reg & ~mask) | (value & mask);
+    if (bits(cpu->mstatus, 7, 6) == 2) cpu->mstatus &= 0xff3f; // MPP=2
+
+    cpu->gpr[rd(insn)] = old;
+
+    cpu->pc += 2;
+    return 0;
 }
 
 uint16_t MD(cpu_t *cpu, uint16_t insn) {
@@ -312,14 +368,6 @@ uint16_t decode(cpu_t *cpu, uint16_t insn) {
     };
 
     return opcodes[bits(insn, 3, 0)](cpu, insn);
-}
-
-uint16_t mip(const cpu_t *cpu) {
-    const bool mtip = cpu->mtime >= cpu->mtimecmp;
-    const bool seip = cpu->key != 0;
-    const bool stip = cpu->mtime >= cpu->stimecmp;
-    
-    return mtip << 2 | seip << 1 | stip;
 }
 
 uint16_t pending_interrupt(const cpu_t *cpu) {
