@@ -84,9 +84,10 @@ typedef struct {
 
     uint16_t key;
     
-    uint64_t mtime;
-    uint64_t mtimecmp;
-    uint64_t stimecmp;
+    union {
+        struct { uint64_t mtime, mtimecmp, stimecmp; };
+        uint16_t timer[12];
+    };
     
     pio_t pio;
 
@@ -121,12 +122,92 @@ uint16_t ram_read(const uint8_t *ram, uint32_t address) {
     return ram[address] | ram[address + 1] << 8;
 }
 
+void ram_write(uint8_t *ram, uint32_t address, uint16_t value) {
+    ram[address] = value;
+    ram[address + 1] = value >> 8;
+}
+
+uint8_t escape_key(void) {
+    static const struct { const char *seq; uint8_t code; } keys[] = {
+        { "[A",   0xD2 }, { "[B",   0xD1 }, { "[C",   0xCF }, { "[D",   0xD0 },
+        { "[H",   0xCA }, { "[F",   0xCD }, { "[1~",  0xCA }, { "[4~",  0xCD },
+        { "[2~",  0xC9 }, { "[3~",  0xCC }, { "[5~",  0xCB }, { "[6~",  0xCE },
+        { "OP",   0xBA }, { "OQ",   0xBB }, { "OR",   0xBC }, { "OS",   0xBD },
+        { "[15~", 0xBE }, { "[17~", 0xBF }, { "[18~", 0xC0 }, { "[19~", 0xC1 },
+        { "[20~", 0xC2 }, { "[21~", 0xC3 }, { "[23~", 0xC4 }, { "[24~", 0xC5 },
+        { NULL }
+    };
+
+    char seq[8] = {0};
+
+    if (read(STDIN_FILENO, seq, 1) != 1) return 0x1B;
+
+    for (size_t n = 1; n < 7; ++n) {
+        if (read(STDIN_FILENO, &seq[n], 1) != 1) break;
+        if (seq[n] >= 0x40) break;
+    }
+
+    for (size_t i = 0; keys[i].seq; ++i)
+        if (!strcmp(seq, keys[i].seq)) return keys[i].code; 
+
+    return 0;
+}
+
+void key_poll(cpu_t *cpu) {
+    uint8_t byte;
+
+    if (cpu->key) return;
+    if (read(STDIN_FILENO, &byte, 1) != 1) return;
+
+    if (byte >= 0x80) return;
+    if (byte == 0x1B) byte = escape_key();
+
+    cpu->key = byte;
+}
+
 uint16_t pte_read(const cpu_t *cpu, uint16_t address) {
     const uint32_t ttp  = bits(cpu->asr, 15, 8) << 12;
     const uint32_t asid = bits(cpu->asr, 6, 0) << 5;
     const uint32_t vpn  = bits(address, 15, 12) << 1;
 
     return ram_read(cpu->ram, ttp | asid | vpn);
+}
+
+bool mmio_read(cpu_t *cpu, uint32_t address, uint16_t *value) {
+    const size_t word = bits(address, 6, 1);
+
+    switch (bits(address, 11, 7)) {
+        case 0:
+            if (word) return false;
+
+            *value = cpu->key;
+            cpu->key = 0;
+            if (*value) key_poll(cpu);
+
+            return true;
+
+        case 1:
+            if (word >= 12) return false;
+
+            *value = cpu->timer[word];
+            return true;
+    }
+
+    return false;
+}
+
+bool mmio_write(cpu_t *cpu, uint32_t address, uint16_t value) {
+    const size_t word = bits(address, 6, 1);
+
+    switch (bits(address, 11, 7)) {
+        case 1:
+            if (word >= 12) return false;
+
+            cpu->timer[word] = value;
+            return true;
+    }
+
+    return false;
 }
 
 uint16_t alu(uint16_t funct3, uint16_t s1, uint16_t s2) {
@@ -254,7 +335,9 @@ uint16_t JMP(cpu_t *cpu, uint16_t insn) {
     return 0;
 }
 
-uint16_t AMO(cpu_t *cpu, uint16_t insn) {}
+uint16_t AMO(cpu_t *cpu, uint16_t insn) {
+    return ILLEGAL_INSTRUCTION;
+}
 
 uint16_t OP(cpu_t *cpu, uint16_t insn) {
     cpu->gpr[rd(insn)] =
@@ -315,7 +398,49 @@ uint16_t MD(cpu_t *cpu, uint16_t insn) {
     return 0;
 }
 
-uint16_t LOAD(cpu_t *cpu, uint16_t insn) {}
+uint16_t LOAD(cpu_t *cpu, uint16_t insn) {
+    const uint16_t s1 = cpu->gpr[rs1(insn)];
+
+    const bool word = bit(insn, 8);
+    const bool sign = bit(insn, 9);
+
+    if (word && sign) return ILLEGAL_INSTRUCTION;
+    if (word && bit(s1, 0)) return LOAD_ADDRESS_MISALIGNED;
+
+    const uint16_t immediate = bits(insn, 15, 13) << 1 | bit(insn, 7);
+
+    uint32_t address = (uint16_t)(s1 + (immediate << word));
+
+    const uint16_t mstatus = cpu->mstatus;
+    const unsigned prv = bit(mstatus, 8) ? bits(mstatus, 7, 6) : cpu->prv;
+
+    if (prv != PRV_M) {
+        const uint16_t pte = pte_read(cpu, address);
+        const uint16_t readable = bit(mstatus, 10) ? 0x0a : 0x02; // MXR
+
+        if ((pte & 0x21) != 0x21 || !(pte & readable)) return LOAD_PAGE_FAULT;
+
+        if (bit(pte, 4) ? prv == PRV_S && !bit(mstatus, 9) : prv == PRV_U)
+            return LOAD_PAGE_FAULT;
+
+        address = bits(pte, 15, 8) << 12 | bits(address, 11, 0);
+    }
+
+    uint16_t value;
+
+    if (address >> 12 == MMIO_PPN) {
+        if (!word || !mmio_read(cpu, address, &value))
+            return LOAD_ACCESS_FAULT;
+    }
+    else if (word) value = ram_read(cpu->ram, address);
+    else if (sign) value = (int8_t)cpu->ram[address];
+    else           value = cpu->ram[address];
+
+    cpu->gpr[rd(insn)] = value;
+
+    cpu->pc += 2;
+    return 0;
+}
 
 uint16_t OP_IMM(cpu_t *cpu, uint16_t insn) {
     const uint16_t immediate =
@@ -347,7 +472,43 @@ uint16_t LUI(cpu_t *cpu, uint16_t insn) {
     return 0;
 }
 
-uint16_t STORE(cpu_t *cpu, uint16_t insn) {}
+uint16_t STORE(cpu_t *cpu, uint16_t insn) {
+    const uint16_t s1 = cpu->gpr[rs1(insn)];
+    const uint16_t s2 = cpu->gpr[rs2(insn)];
+
+    const bool word = bit(insn, 8);
+
+    if (bit(insn, 9)) return ILLEGAL_INSTRUCTION;
+    if (word && bit(s1, 0)) return STORE_ADDRESS_MISALIGNED;
+
+    const uint16_t immediate = bits(insn, 6, 4) << 1 | bit(insn, 7);
+
+    uint32_t address = (uint16_t)(s1 + (immediate << word));
+
+    const uint16_t mstatus = cpu->mstatus;
+    const unsigned prv = bit(mstatus, 8) ? bits(mstatus, 7, 6) : cpu->prv;
+
+    if (prv != PRV_M) {
+        const uint16_t pte = pte_read(cpu, address);
+
+        if ((pte & 0x65) != 0x65) return STORE_PAGE_FAULT;
+
+        if (bit(pte, 4) ? prv == PRV_S && !bit(mstatus, 9) : prv == PRV_U)
+            return STORE_PAGE_FAULT;
+
+        address = bits(pte, 15, 8) << 12 | bits(address, 11, 0);
+    }
+
+    if (address >> 12 == MMIO_PPN) {
+        if (!word || !mmio_write(cpu, address, s2))
+            return STORE_ACCESS_FAULT;
+    }
+    else if (word) ram_write(cpu->ram, address, s2);
+    else           cpu->ram[address] = s2;
+
+    cpu->pc += 2;
+    return 0;
+}
 
 uint16_t AUIPC(cpu_t *cpu, uint16_t insn) {
     const uint16_t immediate =
@@ -450,44 +611,6 @@ void step(cpu_t *cpu) {
     return;
 
     trapped: take_trap(cpu, cause);
-}
-
-uint8_t escape_key(void) {
-    static const struct { const char *seq; uint8_t code; } keys[] = {
-        { "[A",   0xD2 }, { "[B",   0xD1 }, { "[C",   0xCF }, { "[D",   0xD0 },
-        { "[H",   0xCA }, { "[F",   0xCD }, { "[1~",  0xCA }, { "[4~",  0xCD },
-        { "[2~",  0xC9 }, { "[3~",  0xCC }, { "[5~",  0xCB }, { "[6~",  0xCE },
-        { "OP",   0xBA }, { "OQ",   0xBB }, { "OR",   0xBC }, { "OS",   0xBD },
-        { "[15~", 0xBE }, { "[17~", 0xBF }, { "[18~", 0xC0 }, { "[19~", 0xC1 },
-        { "[20~", 0xC2 }, { "[21~", 0xC3 }, { "[23~", 0xC4 }, { "[24~", 0xC5 },
-        { NULL }
-    };
-
-    char seq[8] = {0};
-
-    if (read(STDIN_FILENO, seq, 1) != 1) return 0x1B;
-
-    for (size_t n = 1; n < 7; ++n) {
-        if (read(STDIN_FILENO, &seq[n], 1) != 1) break;
-        if (seq[n] >= 0x40) break;
-    }
-
-    for (size_t i = 0; keys[i].seq; ++i)
-        if (!strcmp(seq, keys[i].seq)) return keys[i].code; 
-
-    return 0;
-}
-
-void key_poll(cpu_t *cpu) {
-    uint8_t byte;
-
-    if (cpu->key) return;
-    if (read(STDIN_FILENO, &byte, 1) != 1) return;
-
-    if (byte >= 0x80) return;
-    if (byte == 0x1B) byte = escape_key();
-
-    cpu->key = byte;
 }
 
 void run_frame(cpu_t *cpu) {
